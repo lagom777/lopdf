@@ -230,3 +230,49 @@ fn crypt_filter_stream_honors_omitted_and_array_decode_parms() {
     decrypt_object(&state, (10, 0), &mut alt_obj).unwrap();
     assert_eq!(alt_obj.as_stream().unwrap().content, b"plain stream");
 }
+
+#[test]
+fn streams_with_a_crypt_filter_are_decoded_after_loading() {
+    let metadata = b"<x:xmpmeta xmlns:x='adobe:ns:meta/'/>".to_vec();
+    let attachment = b"attached text ".repeat(20);
+
+    for version in [4, 5] {
+        // Only the attachment is encrypted, as OpenPDF writes it for `EMBEDDED_FILES_ONLY`.
+        let mut doc = document();
+        let state = state(&doc, version, b"Identity");
+        let metadata_id = doc.add_object(Stream::new(
+            dictionary! { "Type" => "Metadata", "Subtype" => "XML", "Filter" => vec!["Crypt".into()] },
+            metadata.clone(),
+        ));
+        let mut file = Stream::new(dictionary! { "Type" => "EmbeddedFile" }, attachment.clone());
+        file.compress().unwrap();
+        let compressed = file.content.clone();
+        file.dict.set("Filter", vec!["Crypt".into(), "FlateDecode".into()]);
+        file.dict.set(
+            "DecodeParms",
+            vec![dictionary! { "Name" => "StdCF" }.into(), Object::Null],
+        );
+        let attachment_id = doc.add_object(file);
+        doc.encrypt(&state).unwrap();
+        let encrypted = doc.get_object(attachment_id).and_then(Object::as_stream).unwrap();
+        assert_ne!(encrypted.content, compressed);
+
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let loaded = Document::load_mem(&bytes).unwrap();
+
+        for (id, expected) in [(metadata_id, &metadata), (attachment_id, &attachment)] {
+            let mut stream = loaded.get_object(id).and_then(Object::as_stream).unwrap().clone();
+            assert_eq!(&stream.decompressed_content().unwrap(), expected);
+            assert_eq!(
+                &stream.decompressed_content_with_limit(expected.len()).unwrap(),
+                expected
+            );
+            assert!(stream.decompressed_content_with_limit(expected.len() - 1).is_err());
+
+            stream.decompress().unwrap();
+            assert_eq!(&stream.content, expected);
+            assert!(!stream.is_compressed());
+        }
+    }
+}
